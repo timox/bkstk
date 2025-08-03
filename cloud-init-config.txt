@@ -1,0 +1,298 @@
+#cloud-config
+# =====================================================
+# Configuration cloud-init pour VM Debian sur VMware
+# =====================================================
+# Fichier à placer dans /var/lib/cloud/seed/nocloud/user-data
+# ou utiliser avec VMware Customization Specification
+# =====================================================
+
+# Configuration de base
+hostname: docker-vm
+fqdn: docker-vm.local
+manage_etc_hosts: true
+timezone: Europe/Paris
+locale: fr_FR.UTF-8
+
+# Configuration utilisateur
+users:
+  - default
+  - name: dockeradmin
+    groups: [sudo, docker]
+    shell: /bin/bash
+    sudo: ['ALL=(ALL) NOPASSWD:ALL']
+    lock_passwd: false
+    passwd: $6$rounds=4096$xyz$abc123  # Remplacer par hash du mot de passe
+
+# Désactiver cloud-init après le premier boot
+cloud_final_modules:
+  - [scripts-user, always]
+  - [phone-home, once]
+  - [final-message, always]
+  - [power-state-change, once]
+
+# Configuration réseau
+network:
+  version: 2
+  ethernets:
+    ens192:  # Adapter selon l'interface VMware
+      dhcp4: false
+      addresses: [192.168.1.100/24]
+      gateway4: 192.168.1.1
+      nameservers:
+        addresses: [8.8.8.8, 8.8.4.4]
+        search: [local]
+
+# Mise à jour des paquets
+package_update: true
+package_upgrade: true
+package_reboot_if_required: false
+
+# Paquets à installer
+packages:
+  - curl
+  - wget
+  - gnupg
+  - lsb-release
+  - ca-certificates
+  - apt-transport-https
+  - software-properties-common
+  - net-tools
+  - htop
+  - iotop
+  - iftop
+  - vim
+  - nano
+  - git
+  - sudo
+  - ufw
+  - fail2ban
+  - unattended-upgrades
+  - ntp
+  - rsync
+  - zip
+  - unzip
+  - jq
+  - parted
+  - open-vm-tools
+  - bash-completion
+  - screen
+  - tmux
+
+# Configuration des disques
+disk_setup:
+  /dev/sdb:
+    table_type: gpt
+    layout: true
+    overwrite: false
+
+fs_setup:
+  - label: data
+    filesystem: ext4
+    device: /dev/sdb1
+    partition: auto
+    overwrite: false
+
+mounts:
+  - ["/dev/sdb1", "/data", "ext4", "defaults,noatime,nodiratime", "0", "2"]
+
+# Scripts à exécuter
+write_files:
+  # Script de configuration Docker
+  - path: /root/configure-docker.sh
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      
+      # Variables
+      DOCKER_DATA_PATH="/data/docker"
+      BACKUP_PATH="/data/backups"
+      
+      # Installation Docker
+      curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
+      echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/debian $(lsb_release -cs) stable" | tee /etc/apt/sources.list.d/docker.list > /dev/null
+      apt-get update
+      apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+      
+      # Arrêter Docker
+      systemctl stop docker
+      
+      # Créer les répertoires
+      mkdir -p "$DOCKER_DATA_PATH"
+      mkdir -p "$BACKUP_PATH"
+      
+      # Déplacer Docker data
+      if [ -d /var/lib/docker ]; then
+          rsync -avx /var/lib/docker/ "$DOCKER_DATA_PATH/"
+          mv /var/lib/docker /var/lib/docker.old
+      fi
+      ln -s "$DOCKER_DATA_PATH" /var/lib/docker
+      
+      # Configuration daemon.json
+      cat > /etc/docker/daemon.json << 'EOF'
+      {
+          "data-root": "/data/docker",
+          "storage-driver": "overlay2",
+          "log-driver": "json-file",
+          "log-opts": {
+              "max-size": "100m",
+              "max-file": "10"
+          },
+          "live-restore": true,
+          "userland-proxy": false,
+          "features": {
+              "buildkit": true
+          }
+      }
+      EOF
+      
+      # Démarrer Docker
+      systemctl daemon-reload
+      systemctl start docker
+      systemctl enable docker
+      
+      echo "Docker configuré sur /data/docker"
+
+  # Script de sauvegarde
+  - path: /usr/local/bin/backup-docker.sh
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      
+      BACKUP_DIR="/data/backups/docker"
+      DATE=$(date +%Y%m%d_%H%M%S)
+      
+      mkdir -p "$BACKUP_DIR"
+      
+      # Sauvegarde des volumes
+      for volume in $(docker volume ls -q); do
+          docker run --rm \
+              -v "$volume":/data \
+              -v "$BACKUP_DIR":/backup \
+              alpine tar czf "/backup/volume_${volume}_${DATE}.tar.gz" -C /data .
+      done
+      
+      # Nettoyage > 30 jours
+      find "$BACKUP_DIR" -type f -name "*.tar.gz" -mtime +30 -delete
+      
+      echo "Backup terminé: $BACKUP_DIR"
+
+  # Configuration firewall
+  - path: /etc/ufw/after.rules
+    append: true
+    content: |
+      
+      # Docker UFW rules
+      *filter
+      :DOCKER-USER - [0:0]
+      :DOCKER-USER-ALLOW - [0:0]
+      -A DOCKER-USER -j DOCKER-USER-ALLOW
+      -A DOCKER-USER-ALLOW -j RETURN
+      -A DOCKER-USER -j DROP
+      COMMIT
+
+  # Configuration sysctl
+  - path: /etc/sysctl.d/99-docker.conf
+    content: |
+      # Performance réseau
+      net.core.somaxconn = 1024
+      net.ipv4.ip_forward = 1
+      net.bridge.bridge-nf-call-iptables = 1
+      net.bridge.bridge-nf-call-ip6tables = 1
+      
+      # Limites fichiers
+      fs.file-max = 2097152
+      fs.inotify.max_user_watches = 524288
+      
+      # Mémoire
+      vm.max_map_count = 262144
+      vm.swappiness = 10
+
+  # Aliases bash
+  - path: /etc/profile.d/docker-aliases.sh
+    content: |
+      # Alias Docker
+      alias d='docker'
+      alias dc='docker-compose'
+      alias dps='docker ps'
+      alias dpsa='docker ps -a'
+      alias dimg='docker images'
+      alias dlog='docker logs -f'
+      alias dexec='docker exec -it'
+      alias dprune='docker system prune -af'
+      alias dstats='docker stats'
+      
+      # Fonctions
+      dsh() { docker exec -it "$1" /bin/bash || docker exec -it "$1" /bin/sh; }
+      dclean() { docker system prune -af --volumes; }
+
+  # Flag de completion
+  - path: /etc/vm-init.completed
+    content: |
+      INIT_DATE=$(date)
+      INIT_METHOD=cloud-init
+
+# Commandes à exécuter
+runcmd:
+  # Configuration système
+  - timedatectl set-timezone Europe/Paris
+  - hostnamectl set-hostname docker-vm
+  
+  # Créer les répertoires
+  - mkdir -p /data/{docker,backups,applications,logs}
+  
+  # Exécuter le script Docker
+  - /root/configure-docker.sh
+  
+  # Configuration firewall
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow ssh
+  - ufw allow 80/tcp
+  - ufw allow 443/tcp
+  - ufw allow 8080/tcp
+  - ufw --force enable
+  
+  # Configuration fail2ban
+  - systemctl enable fail2ban
+  - systemctl start fail2ban
+  
+  # Sysctl
+  - sysctl -p /etc/sysctl.d/99-docker.conf
+  
+  # Crontab pour backups
+  - echo "0 2 * * * /usr/local/bin/backup-docker.sh" | crontab -
+  
+  # Installation docker-compose
+  - curl -L "https://github.com/docker/compose/releases/download/v2.24.1/docker-compose-$(uname -s)-$(uname -m)" -o /usr/local/bin/docker-compose
+  - chmod +x /usr/local/bin/docker-compose
+  
+  # Test Docker
+  - docker run --rm hello-world
+  
+  # Message final
+  - echo "VM initialisée avec succès!" > /etc/motd
+  - echo "Docker data: /data/docker" >> /etc/motd
+  - echo "Backups: /data/backups" >> /etc/motd
+
+# Message final
+final_message: |
+  ========================================
+  VM DEBIAN DOCKER INITIALISÉE
+  ========================================
+  Hostname: $HOSTNAME
+  IP: $IPADDRESS
+  Docker: /data/docker
+  Backups: /data/backups
+  
+  La VM est prête à l'emploi!
+  ========================================
+  
+  Temps de boot: $UPTIME secondes
+
+# Power state (optionnel - redémarrage après init)
+power_state:
+  delay: now
+  mode: reboot
+  message: Redémarrage après initialisation
+  timeout: 30
+  condition: true
